@@ -863,7 +863,14 @@
         </div>
       </section>
 
-      <div id="globalErrorBanner" class="error-banner" hidden role="alert"></div>
+      <div id="globalErrorBanner" class="error-banner" hidden role="alert">
+        <span id="globalErrorText"></span>
+        <div id="globalErrorActions" style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px;" hidden>
+          <button type="button" id="errorUseLocalBtn" class="btn btn-secondary btn-sm">
+            로컬 저장소로 계속하기
+          </button>
+        </div>
+      </div>
 
       <section class="summary-strip" aria-label="분실물 현황 요약">
         <div class="summary-cell">
@@ -888,16 +895,21 @@
               <div>
                 <h2 id="registerHeading" class="panel-title">분실물 등록</h2>
                 <p class="panel-desc">
-                  물품명, 분류, 발견 장소를 입력하면 Firestore에 ‘보관중’ 상태로 저장됩니다.
+                  물품명, 분류, 발견 장소를 입력하면 ‘보관중’ 상태로 저장됩니다.
                 </p>
               </div>
             </div>
 
             <div id="authNoticeBar" class="auth-notice" hidden>
-              <span>Firestore에 안전하게 저장하고 내 분실물 목록을 조회하려면 Google 계정으로 로그인하세요.</span>
-              <button type="button" id="inlineSignInBtn" class="btn btn-primary btn-sm">
-                Google 로그인
-              </button>
+              <span>Firestore 동기화를 위해 Google 로그인을 사용하거나, 로그인 없이 브라우저 로컬 저장소로 바로 시작할 수 있습니다.</span>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                <button type="button" id="inlineSignInBtn" class="btn btn-primary btn-sm">
+                  Google 로그인
+                </button>
+                <button type="button" id="useLocalModeBtn" class="btn btn-secondary btn-sm">
+                  로컬 저장소로 사용하기
+                </button>
+              </div>
             </div>
 
             <form id="registerForm" novalidate>
@@ -1168,6 +1180,8 @@
         GoogleAuthProvider,
         onAuthStateChanged,
         signInWithPopup,
+        signInWithRedirect,
+        getRedirectResult,
         signOut,
       } from "https://www.gstatic.com/firebasejs/11.4.0/firebase-auth.js";
       import {
@@ -1198,6 +1212,7 @@
 
       const COLLECTION_NAME = "lost_items";
       const LOCAL_CFG_KEY = "lost_found_firebase_cfg_v1";
+      const LOCAL_ITEMS_KEY = "lost_found_items_v1";
 
       // Blueprint Schema Bounds (synchronized verbatim with firebase-blueprint.json & firestore.rules)
       const SCHEMA_LIMITS = {
@@ -1225,6 +1240,7 @@
         googleProvider: null,
         user: null,
         authReady: false,
+        localMode: false,
         unsubscribeAuth: null,
         unsubscribeSnapshot: null,
         items: [],
@@ -1237,10 +1253,14 @@
       // DOM elements
       const authActionBtn = document.getElementById("authActionBtn");
       const inlineSignInBtn = document.getElementById("inlineSignInBtn");
+      const useLocalModeBtn = document.getElementById("useLocalModeBtn");
+      const errorUseLocalBtn = document.getElementById("errorUseLocalBtn");
       const authNoticeBar = document.getElementById("authNoticeBar");
       const storageModeBadge = document.getElementById("storageModeBadge");
       const footerAccountText = document.getElementById("footerAccountText");
       const globalErrorBanner = document.getElementById("globalErrorBanner");
+      const globalErrorText = document.getElementById("globalErrorText");
+      const globalErrorActions = document.getElementById("globalErrorActions");
 
       const countTotal = document.getElementById("countTotal");
       const countStored = document.getElementById("countStored");
@@ -1314,14 +1334,44 @@
         }
       }
 
-      function showGlobalError(message) {
+      function showGlobalError(message, showLocalFallback = false) {
         if (!message) {
           globalErrorBanner.hidden = true;
-          globalErrorBanner.textContent = "";
+          globalErrorText.textContent = "";
+          globalErrorActions.hidden = true;
           return;
         }
         globalErrorBanner.hidden = false;
-        globalErrorBanner.textContent = message;
+        globalErrorText.textContent = message;
+        globalErrorActions.hidden = !showLocalFallback;
+      }
+
+      function loadLocalItems() {
+        try {
+          const raw = localStorage.getItem(LOCAL_ITEMS_KEY);
+          if (!raw) return [];
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      }
+
+      function saveLocalItems(items) {
+        localStorage.setItem(LOCAL_ITEMS_KEY, JSON.stringify(items));
+      }
+
+      function enableLocalMode() {
+        detachFirestoreListener();
+        state.localMode = true;
+        state.loading = false;
+        state.items = loadLocalItems();
+        showGlobalError("");
+        storageModeBadge.textContent = "브라우저 로컬 저장소 (비로그인 모드)";
+        storageModeBadge.classList.remove("is-firebase");
+        updateAuthUi();
+        renderAll();
+        setFeedback(registerFeedback, "로컬 저장소 모드로 전환되었습니다. 바로 등록할 수 있습니다.", "success");
       }
 
       function getTodayDateString() {
@@ -1437,11 +1487,16 @@
           authActionBtn.className = "btn btn-secondary btn-sm";
           authNoticeBar.hidden = true;
           footerAccountText.textContent = `계정: ${label}`;
+        } else if (state.localMode) {
+          authActionBtn.textContent = "Google 로그인";
+          authActionBtn.className = "btn btn-secondary btn-sm";
+          authNoticeBar.hidden = true;
+          footerAccountText.textContent = "로컬 저장소 모드 사용 중 (언제든 Google 로그인 가능)";
         } else {
           authActionBtn.textContent = "Google 로그인";
           authActionBtn.className = "btn btn-primary btn-sm";
           authNoticeBar.hidden = false;
-          footerAccountText.textContent = "Firestore 연동을 위해 Google 로그인이 필요합니다";
+          footerAccountText.textContent = "Firestore 연동 또는 로컬 저장소 모드를 선택하세요";
         }
       }
 
@@ -1542,8 +1597,10 @@
         state.auth = auth;
         state.db = db;
         state.googleProvider = new GoogleAuthProvider();
+        state.googleProvider.setCustomParameters({ prompt: "select_account" });
         state.authReady = false;
         state.user = null;
+        state.localMode = false;
         state.items = [];
         state.loading = true;
 
@@ -1554,26 +1611,85 @@
 
         testConnection(db);
 
+        getRedirectResult(auth).catch((error) => {
+          console.error("Redirect sign-in error:", error);
+          showAuthErrorMessage(error);
+        });
+
         state.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
           state.user = user;
           state.authReady = true;
+          if (user) {
+            state.localMode = false;
+            storageModeBadge.textContent = `Firebase Firestore (${cfg.projectId})`;
+            storageModeBadge.classList.add("is-firebase");
+            showGlobalError("");
+          }
           updateAuthUi();
-          attachFirestoreListener();
+          if (!state.localMode) {
+            attachFirestoreListener();
+          }
         });
       }
 
+      function showAuthErrorMessage(error) {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+        const host = window.location.hostname || window.location.protocol;
+        let msg = "";
+
+        if (code === "auth/unauthorized-domain") {
+          msg = `현재 도메인(${host})이 Firebase 승인된 도메인에 등록되지 않아 Google 로그인을 진행할 수 없습니다. Firebase 콘솔 > Authentication > Settings > Authorized domains에 '${host}'를 추가하거나, 아래 버튼으로 로컬 저장소를 이용해 주세요.`;
+        } else if (code === "auth/popup-blocked") {
+          msg = "브라우저가 Google 로그인 팝업을 차단했습니다. 팝업 차단을 허용하거나 아래 버튼으로 로컬 저장소를 이용해 주세요.";
+        } else if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+          msg = "로그인 창이 닫혔거나 브라우저의 서드파티 쿠키/팝업 제한으로 취소되었습니다. 새 탭에서 열거나 아래 버튼으로 로컬 저장소를 이용해 주세요.";
+        } else if (code === "auth/operation-not-supported-in-this-environment") {
+          msg = "현재 브라우저 환경(file:// 또는 제한된 iframe)에서는 Google 팝업 로그인이 지원되지 않습니다. 웹 서버(HTTPS)에서 열거나 아래 버튼으로 로컬 저장소를 이용해 주세요.";
+        } else if (code === "auth/operation-not-allowed") {
+          msg = "Firebase 프로젝트에서 Google 로그인 제공업체가 활성화되어 있지 않습니다. Firebase 콘솔에서 활성화하거나 로컬 저장소를 이용해 주세요.";
+        } else {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          msg = `Google 로그인 오류${code ? ` (${code})` : ""}: ${rawMsg}`;
+        }
+
+        showGlobalError(msg, true);
+        setFeedback(registerFeedback, "Google 로그인에 실패했습니다. 상단 안내를 확인하세요.", "error");
+      }
+
       async function handleSignIn() {
-        if (!state.auth || !state.googleProvider) return;
+        if (!state.auth || !state.googleProvider) {
+          showGlobalError("Firebase 인증 초기화가 완료되지 않았습니다. 연결 설정을 확인하거나 로컬 저장소를 이용해 주세요.", true);
+          return;
+        }
+
+        authActionBtn.disabled = true;
+        authActionBtn.textContent = "로그인 중...";
+        if (inlineSignInBtn) inlineSignInBtn.disabled = true;
+
         try {
           showGlobalError("");
           await signInWithPopup(state.auth, state.googleProvider);
         } catch (error) {
           console.error("Google sign-in error:", error);
-          setFeedback(
-            registerFeedback,
-            `로그인 실패: ${error instanceof Error ? error.message : "팝업을 확인하세요."}`,
-            "error"
-          );
+          const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+          const isTopWindow = window.self === window.top;
+          if (
+            isTopWindow &&
+            (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") &&
+            window.location.protocol.startsWith("http")
+          ) {
+            try {
+              await signInWithRedirect(state.auth, state.googleProvider);
+              return;
+            } catch (redirectError) {
+              showAuthErrorMessage(redirectError);
+              return;
+            }
+          }
+          showAuthErrorMessage(error);
+        } finally {
+          if (inlineSignInBtn) inlineSignInBtn.disabled = false;
+          updateAuthUi();
         }
       }
 
@@ -1616,6 +1732,29 @@
       }
 
       async function createLostItem(rawName, rawCategory, rawLocation) {
+        if (state.localMode) {
+          const name = rawName.trim().slice(0, SCHEMA_LIMITS.nameMax);
+          const category = rawCategory.trim().slice(0, SCHEMA_LIMITS.categoryMax);
+          const location = rawLocation.trim().slice(0, SCHEMA_LIMITS.locationMax);
+          if (!name || !category || !location) {
+            throw new Error("VALIDATION:물품명, 분류, 발견 장소를 모두 입력하세요.");
+          }
+          const nowMs = Date.now();
+          const newItem = {
+            id: `local_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+            name,
+            category,
+            location,
+            status: "보관중",
+            registeredDate: getTodayDateString(),
+            createdMs: nowMs,
+          };
+          state.items = [newItem, ...state.items];
+          saveLocalItems(state.items);
+          renderAll();
+          return;
+        }
+
         const uid = state.user?.uid;
         if (!state.authReady || !uid || !state.db) {
           throw new Error("AUTH_REQUIRED");
@@ -1631,6 +1770,15 @@
       }
 
       async function markItemReturned(itemId) {
+        if (state.localMode) {
+          state.items = state.items.map((item) =>
+            item.id === itemId ? { ...item, status: "반환 완료" } : item
+          );
+          saveLocalItems(state.items);
+          renderAll();
+          return;
+        }
+
         if (!state.authReady || !state.user || !state.db) {
           throw new Error("AUTH_REQUIRED");
         }
@@ -1649,6 +1797,13 @@
       }
 
       async function removeLostItem(itemId) {
+        if (state.localMode) {
+          state.items = state.items.filter((item) => item.id !== itemId);
+          saveLocalItems(state.items);
+          renderAll();
+          return;
+        }
+
         if (!state.authReady || !state.user || !state.db) {
           throw new Error("AUTH_REQUIRED");
         }
@@ -1674,7 +1829,7 @@
       }
 
       function renderList() {
-        if (!state.authReady || state.loading) {
+        if (!state.localMode && (!state.authReady || state.loading)) {
           listContainer.innerHTML = `
             <div class="empty-state">
               <p class="empty-state-title">분실물 목록을 불러오는 중입니다</p>
@@ -1684,11 +1839,11 @@
           return;
         }
 
-        if (!state.user) {
+        if (!state.localMode && !state.user) {
           listContainer.innerHTML = `
             <div class="empty-state">
               <p class="empty-state-title">로그인이 필요합니다</p>
-              <p style="margin: 0;">상단 또는 위 안내의 ‘Google 로그인’을 클릭하면 Firestore에 저장된 목록이 표시됩니다.</p>
+              <p style="margin: 0;">‘Google 로그인’으로 Firestore에 연결하거나, 위 안내의 ‘로컬 저장소로 사용하기’를 선택하세요.</p>
             </div>
           `;
           return;
@@ -1866,12 +2021,18 @@
       });
 
       inlineSignInBtn.addEventListener("click", handleSignIn);
+      useLocalModeBtn.addEventListener("click", enableLocalMode);
+      errorUseLocalBtn.addEventListener("click", enableLocalMode);
 
       // Event Listeners: Register Form
       registerForm.addEventListener("submit", async (event) => {
         event.preventDefault();
-        if (!state.user) {
-          setFeedback(registerFeedback, "먼저 Google 계정으로 로그인하세요.", "error");
+        if (!state.localMode && !state.user) {
+          setFeedback(
+            registerFeedback,
+            "먼저 Google 로그인을 하거나 ‘로컬 저장소로 사용하기’를 선택하세요.",
+            "error"
+          );
           return;
         }
 
@@ -1880,13 +2041,22 @@
         const location = itemLocationInput.value;
 
         registerSubmitBtn.disabled = true;
-        setFeedback(registerFeedback, "Firestore에 저장 중입니다...");
+        setFeedback(
+          registerFeedback,
+          state.localMode ? "로컬 저장소에 저장 중입니다..." : "Firestore에 저장 중입니다..."
+        );
 
         try {
           await createLostItem(name, category, location);
           registerForm.reset();
           itemNameInput.focus();
-          setFeedback(registerFeedback, "Firestore에 ‘보관중’ 상태로 등록되었습니다.", "success");
+          setFeedback(
+            registerFeedback,
+            state.localMode
+              ? "로컬 저장소에 ‘보관중’ 상태로 등록되었습니다."
+              : "Firestore에 ‘보관중’ 상태로 등록되었습니다.",
+            "success"
+          );
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           if (msg.startsWith("VALIDATION:")) {
